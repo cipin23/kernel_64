@@ -1,0 +1,101 @@
+name: Fix memcg and Build
+
+# Jalankan dari branch up336 (Actions > Fix memcg and Build > Run workflow, pilih branch up336)
+on:
+  workflow_dispatch:
+    inputs:
+      repack:
+        description: 'Repack boot.img dari boot.img di root repo (repack_a02.py)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fix memcg (free_percpu stat -> stat_cpu)
+        run: |
+          set -e
+          F=mm/memcontrol.c
+          sed -i 's/free_percpu(memcg->stat);/free_percpu(memcg->stat_cpu);/' "$F"
+          grep -n 'free_percpu(memcg' "$F"
+          grep -q 'free_percpu(memcg->stat_cpu);' "$F"
+          if grep -q 'free_percpu(memcg->stat);' "$F"; then echo 'fix gagal'; exit 1; fi
+          git diff --stat
+
+      - name: Commit and push fix
+        run: |
+          if git diff --quiet -- mm/memcontrol.c; then
+            echo "mm/memcontrol.c sudah ter-fix, tidak ada yang di-commit"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "actions@github.com"
+          git add mm/memcontrol.c
+          git commit -m "mm/memcontrol: free memcg->stat_cpu, bukan memcg->stat (fix oops di mem_cgroup_css_free)"
+          git push origin HEAD:${{ github.ref_name }}
+
+      - name: Preparing
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc libssl-dev
+
+      - name: Building
+        run: |
+          cd ${GITHUB_WORKSPACE}
+          cd toolchain && mkdir -p clang2 && cd clang2
+          wget -q https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/+archive/refs/heads/android11-release.tar.gz
+          tar -xf android11-release.tar.gz && rm android11-release.tar.gz
+          cd ${GITHUB_WORKSPACE}
+          export KBUILD_BUILD_USER="${{ github.actor }}"
+          chmod +x -R toolchain
+          chmod +x z64
+          ./z64
+
+      - name: Set Properties
+        id: props
+        run: |
+          echo "date=$(TZ=Asia/Jakarta date +%Y%m%d-%I%M%p)" >> $GITHUB_OUTPUT
+          echo "sha=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+      - name: Package
+        run: |
+          cd ${GITHUB_WORKSPACE}
+          mkdir -p dist
+          cp out/arch/arm64/boot/Image.gz-dtb dist/Image.gz-dtb
+          cp build.log dist/build.log
+          ls -l dist
+
+      - name: Repack boot.img
+        if: ${{ inputs.repack }}
+        continue-on-error: true
+        run: |
+          cd ${GITHUB_WORKSPACE}
+          python3 repack_a02.py boot.img out/arch/arm64/boot/Image.gz-dtb dist/boot_new.img
+          sha256sum dist/boot_new.img
+
+      - name: Release
+        uses: ncipollo/release-action@v1.12.0
+        with:
+          artifacts: |
+            ${{ github.workspace }}/dist/*
+          name: Kernel SM-A022F memcg-fix - ${{ steps.props.outputs.date }}
+          draft: false
+          prerelease: false
+          tag: ${{ github.run_id }}-${{ steps.props.outputs.date }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          body: |
+            ## Notes
+              - Fix mm/memcontrol.c: free_percpu(memcg->stat_cpu) (commit ${{ steps.props.outputs.sha }}).
+              - Image.gz-dtb = kernel mentah, boot_new.img = hasil repack_a02.py dari boot.img di root repo (kalau repack dinyalakan dan berhasil).
+              - build.log ikut dilampirkan.
+
+      - name: Link of Release
+        run: |
+          echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${{ github.run_id }}-${{ steps.props.outputs.date }}"
